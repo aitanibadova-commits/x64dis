@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: |
+          if [ "${{ matrix.compiler }}" = clang ]; then export CXX=clang++; else export CXX=g++; fi
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug -DX64DIS_SANITIZE=ON
+      - name: Build
+        run: |
+          cmake --build build -j
+          cmake --build build-asan -j
+      - name: Unit tests (ASan + UBSan)
+        run: ./build-asan/x64dis-tests
+      - name: Differential test against objdump
+        run: |
+          python3 tools/compare_objdump.py build/x64dis \
+            /usr/bin/ls /usr/bin/bash /usr/bin/git /lib/x86_64-linux-gnu/libc.so.6 \
+            /lib/x86_64-linux-gnu/libcrypto.so.3 /lib/x86_64-linux-gnu/libstdc++.so.6 \
+            --operands --min-length 99.99 --min-mnemonic 99.99
+      - name: CFG recovery on the sample program
+        run: |
+          gcc -O2 -o dispatch examples/dispatch.c
+          ./build-asan/x64dis funcs dispatch | tee funcs.txt
+          grep -q "run  \[switch\]" funcs.txt
+          ./build-asan/x64dis cfg dispatch run > run.dot
+          grep -q "dashed" run.dot
+      - name: Whole-binary runs under sanitizers
+        run: |
+          for b in /usr/bin/bash /usr/bin/git /lib/x86_64-linux-gnu/libc.so.6; do
+            ./build-asan/x64dis funcs "$b" | tail -1
+          done
