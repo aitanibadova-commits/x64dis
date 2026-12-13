@@ -20,20 +20,20 @@ std::size_t Function::edge_count() const {
     return n;
 }
 
-std::span<const std::uint8_t> ElfCodeSource::code_at(std::uint64_t addr) const {
+std::span<const std::uint8_t> ImageCodeSource::code_at(std::uint64_t addr) const {
     const Section* s = elf_.section_at(addr);
     if (!s || !s->executable()) return {};
     return elf_.bytes_at(addr, 15);
 }
 
-bool ElfCodeSource::read_i32(std::uint64_t addr, std::int32_t& out) const {
+bool ImageCodeSource::read_i32(std::uint64_t addr, std::int32_t& out) const {
     auto b = elf_.bytes_at(addr, 4);
     if (b.size() < 4) return false;
     out = static_cast<std::int32_t>(std::uint32_t(b[0]) | std::uint32_t(b[1]) << 8 | std::uint32_t(b[2]) << 16 | std::uint32_t(b[3]) << 24);
     return true;
 }
 
-bool ElfCodeSource::is_noreturn(std::uint64_t target) const {
+bool ImageCodeSource::is_noreturn(std::uint64_t target) const {
     static const std::unordered_set<std::string> kNoReturn = {
         "exit", "_exit", "_Exit", "abort", "__stack_chk_fail", "__assert_fail", "__cxa_throw",
         "__cxa_rethrow", "__cxa_bad_cast", "__cxa_bad_typeid", "__cxa_throw_bad_array_new_length",
@@ -42,12 +42,14 @@ bool ElfCodeSource::is_noreturn(std::uint64_t target) const {
         "_ZSt9terminatev", "_ZSt17__throw_bad_allocv", "_ZSt20__throw_length_errorPKc",
         "_ZSt24__throw_out_of_range_fmtPKcz", "_ZSt19__throw_logic_errorPKc",
         "_ZSt20__throw_out_of_rangePKc", "_ZSt25__throw_bad_function_callv",
-        "_ZSt16__throw_bad_castv", "_ZSt28__throw_bad_array_new_lengthv"};
+        "_ZSt16__throw_bad_castv", "_ZSt28__throw_bad_array_new_lengthv",
+        // Windows
+        "ExitProcess", "ExitThread", "FatalExit", "FatalAppExitA", "FatalAppExitW", "RtlExitUserProcess",
+        "__report_gsfailure", "_invalid_parameter_noinfo_noreturn", "_CxxThrowException", "__fastfail"};
     auto sym = elf_.function_at(target);
     if (sym) {
-        std::string name = sym->name;
-        const bool plt = name.size() > 4 && name.ends_with("@plt");
-        if (plt) name.resize(name.size() - 4);
+        const bool plt = Image::is_import(sym->name);
+        const std::string name = Image::import_name(sym->name);
         if (kNoReturn.count(name)) return true;
         if (plt) return false;   // an import we know nothing about
     }
@@ -111,7 +113,8 @@ struct Builder {
             if (!add && i.mnemonic == "add" && i.op_count == 2 && i.ops[0].kind == OpKind::Reg && i.ops[1].kind == OpKind::Reg &&
                 full_reg(i.ops[0].reg) == target)
                 add = &i;
-            else if (add && !load && i.mnemonic == "movsxd" && i.op_count == 2 && i.ops[1].kind == OpKind::Mem && i.ops[1].mem.scale == 4)
+            else if (add && !load && (i.mnemonic == "movsxd" || (i.mnemonic == "mov" && i.ops[0].kind == OpKind::Reg && i.ops[0].reg.cls == RegClass::Gpr32)) &&
+                     i.op_count == 2 && i.ops[1].kind == OpKind::Mem && i.ops[1].mem.scale == 4)
                 load = &i;
             else if (i.mnemonic == "cmp" && i.op_count == 2 && i.ops[1].kind == OpKind::Imm && bound < 0)
                 bound = i.ops[1].imm;
@@ -134,11 +137,18 @@ struct Builder {
             }
         }
         if (!table) return {};
+        // GCC/Clang: the base is the table, entries are signed offsets from it.
+        // MSVC: the base is the image base (__ImageBase), the table sits at base+disp and its
+        // entries are unsigned RVAs: mov ecx, dword ptr [rdx+rax*4+table_rva].
+        const bool rva_entries = load->mnemonic == "mov";
+        const std::uint64_t base_value = table;
+        table += static_cast<std::uint64_t>(load->ops[1].mem.disp);
         std::vector<std::uint64_t> targets;
         for (std::int64_t k = 0; k <= bound; ++k) {
             std::int32_t entry = 0;
             if (!read_table_(table + static_cast<std::uint64_t>(k) * 4, entry)) return {};
-            std::uint64_t t = table + static_cast<std::uint64_t>(static_cast<std::int64_t>(entry));
+            const std::uint64_t t = rva_entries ? base_value + static_cast<std::uint32_t>(entry)
+                                                : base_value + static_cast<std::uint64_t>(static_cast<std::int64_t>(entry));
             if (src.code_at(t).empty()) return {};
             targets.push_back(t);
         }
@@ -198,6 +208,9 @@ struct Builder {
                         if (std::uint64_t t = i.branch_target()) {
                             fn.callees.insert(t);
                             if (src.is_noreturn(t)) { stop = true; break; }
+                        } else if (i.op_count == 1 && i.ops[0].kind == OpKind::Mem && i.ops[0].mem.base.cls == RegClass::Rip &&
+                                   src.is_noreturn(i.ops[0].target)) {
+                            stop = true;   // call through an import slot of a no-return function (PE)
                         }
                         break;
                     case Flow::Ret:
@@ -240,7 +253,9 @@ struct Builder {
             }
             const bool ends = insn.flow == Flow::Jump || insn.flow == Flow::CondJump || insn.flow == Flow::Ret ||
                               insn.flow == Flow::Stop || insn.flow == Flow::Invalid ||
-                              (insn.flow == Flow::Call && insn.branch_target() && src.is_noreturn(insn.branch_target()));
+                              (insn.flow == Flow::Call && insn.branch_target() && src.is_noreturn(insn.branch_target())) ||
+                              (insn.flow == Flow::Call && !insn.branch_target() && insn.op_count == 1 && insn.ops[0].kind == OpKind::Mem &&
+                               insn.ops[0].mem.base.cls == RegClass::Rip && src.is_noreturn(insn.ops[0].target));
             if (insn.flow == Flow::Ret) cur->returns = true;
             if (ends) cur = nullptr;
         }
@@ -257,7 +272,7 @@ Function build_function(const CodeSource& src, std::uint64_t entry, std::string 
     b.fn.entry = entry;
     b.fn.name = std::move(name);
     b.read_table_ = [&src](std::uint64_t addr, std::int32_t& out) {
-        auto* e = dynamic_cast<const ElfCodeSource*>(&src);
+        auto* e = dynamic_cast<const ImageCodeSource*>(&src);
         if (!e) return false;
         return e->read_i32(addr, out);
     };
@@ -283,7 +298,7 @@ std::string hex(std::uint64_t v) {
 }
 }  // namespace
 
-std::string annotate(const Instruction& insn, const ElfFile* elf) {
+std::string annotate(const Instruction& insn, const Image* elf) {
     std::string s = format(insn);
     if (!elf) return s;
     for (int k = 0; k < insn.op_count; ++k) {
@@ -297,7 +312,7 @@ std::string annotate(const Instruction& insn, const ElfFile* elf) {
     return s;
 }
 
-std::string to_dot(const Function& fn, const ElfFile* elf) {
+std::string to_dot(const Function& fn, const Image* elf) {
     std::string out = "digraph \"" + dot_escape(fn.name.empty() ? hex(fn.entry) : fn.name) + "\" {\n";
     out += "  graph [nodesep=0.5, ranksep=0.45];\n";
     out += "  node [shape=box, fontname=\"monospace\", fontsize=10, style=filled, fillcolor=\"#f7f7f7\"];\n";
@@ -321,11 +336,11 @@ std::string to_dot(const Function& fn, const ElfFile* elf) {
     return out;
 }
 
-std::vector<Function> discover_functions(const ElfFile& elf, std::size_t limit) {
-    ElfCodeSource src(elf);
+std::vector<Function> discover_functions(const Image& elf, std::size_t limit) {
+    ImageCodeSource src(elf);
     std::map<std::uint64_t, std::string> todo;
     for (const auto& s : elf.functions())
-        if (!s.name.ends_with("@plt")) todo.emplace(s.addr, s.name);
+        if (s.function && !Image::is_import(s.name)) todo.emplace(s.addr, s.name);
     if (elf.entry() && !src.code_at(elf.entry()).empty()) todo.emplace(elf.entry(), "_start");
     for (const auto& f : elf.eh_frame_functions())
         if (!src.code_at(f.addr).empty()) todo.emplace(f.addr, "sub_" + hex(f.addr).substr(2));
@@ -343,7 +358,7 @@ std::vector<Function> discover_functions(const ElfFile& elf, std::size_t limit) 
         for (auto c : fn.callees) {
             if (done.count(c)) continue;
             auto sym = elf.function_at(c);
-            if (sym && sym->name.ends_with("@plt")) continue;
+            if (sym && Image::is_import(sym->name)) continue;
             work.emplace_back(c, sym ? sym->name : "sub_" + hex(c).substr(2));
         }
         out.push_back(std::move(fn));

@@ -1,4 +1,4 @@
-#include "x64dis/elf.hpp"
+#include "x64dis/image.hpp"
 
 #include "x64dis/decoder.hpp"
 
@@ -16,23 +16,38 @@ constexpr std::uint8_t STT_FUNC = 2, STT_GNU_IFUNC = 10;
 
 }  // namespace
 
-ElfFile ElfFile::load(const std::string& path) {
+Image Image::load(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
-    if (!in) throw ElfError("cannot open " + path);
+    if (!in) throw ImageError("cannot open " + path);
     in.seekg(0, std::ios::end);
     std::vector<std::uint8_t> data(static_cast<std::size_t>(in.tellg()));
     in.seekg(0);
     in.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size()));
-    return ElfFile(std::move(data));
+    return Image(std::move(data));
 }
 
-ElfFile::ElfFile(std::vector<std::uint8_t> data) : data_(std::move(data)) { parse(); }
+Image::Image(std::vector<std::uint8_t> data) : data_(std::move(data)) {
+    if (data_.size() >= 2 && data_[0] == 'M' && data_[1] == 'Z') {
+        format_ = Format::Pe;
+        parse_pe();
+    } else {
+        parse_elf();
+    }
+    finalize();
+}
+
+bool Image::is_import(const std::string& n) { return n.ends_with("@plt") || n.ends_with("@thunk") || n.ends_with("@iat"); }
+
+std::string Image::import_name(const std::string& n) {
+    if (!is_import(n)) return n;
+    return n.substr(0, n.rfind('@'));
+}
 
 namespace {
 struct Reader {
     const std::vector<std::uint8_t>& d;
     std::uint64_t u(std::uint64_t off, unsigned n) const {
-        if (off > d.size() || d.size() - off < n) throw ElfError("truncated ELF file");
+        if (off > d.size() || d.size() - off < n) throw ImageError("truncated ELF file");
         std::uint64_t v = 0;
         for (unsigned i = 0; i < n; ++i) v |= std::uint64_t(d[off + i]) << (8 * i);
         return v;
@@ -45,16 +60,16 @@ struct Reader {
 };
 }  // namespace
 
-void ElfFile::parse() {
+void Image::parse_elf() {
     Reader r{data_};
     if (data_.size() < 64 || data_[0] != 0x7f || data_[1] != 'E' || data_[2] != 'L' || data_[3] != 'F')
-        throw ElfError("not an ELF file");
-    if (data_[4] != 2 || data_[5] != 1) throw ElfError("only 64-bit little-endian ELF is supported");
-    if (r.u(18, 2) != 62) throw ElfError("not an x86-64 binary");
-    type_ = static_cast<std::uint16_t>(r.u(16, 2));
+        throw ImageError("not an ELF file");
+    if (data_[4] != 2 || data_[5] != 1) throw ImageError("only 64-bit little-endian ELF is supported");
+    if (r.u(18, 2) != 62) throw ImageError("not an x86-64 binary");
+    pie_ = r.u(16, 2) == 3;
     entry_ = r.u(24, 8);
     std::uint64_t shoff = r.u(40, 8), shentsize = r.u(58, 2), shnum = r.u(60, 2), shstrndx = r.u(62, 2);
-    if (shnum > 4096 || (shnum && shentsize < 64)) throw ElfError("bad section header table");
+    if (shnum > 4096 || (shnum && shentsize < 64)) throw ImageError("bad section header table");
 
     std::vector<std::uint32_t> name_offsets;
     for (std::uint64_t i = 0; i < shnum; ++i) {
@@ -66,6 +81,7 @@ void ElfFile::parse() {
         s.addr = r.u(o + 16, 8);
         s.offset = r.u(o + 24, 8);
         s.size = r.u(o + 32, 8);
+        s.file_size = s.type == SHT_NOBITS ? 0 : s.size;
         sections_.push_back(s);
     }
     if (shstrndx < sections_.size()) {
@@ -76,7 +92,9 @@ void ElfFile::parse() {
     for (const auto& s : sections_)
         if (s.type == SHT_SYMTAB || s.type == SHT_DYNSYM) parse_symbols(s);
     parse_plt();
+}
 
+void Image::finalize() {
     // keep one symbol per address, preferring named non-PLT symbols with a size
     std::sort(functions_.begin(), functions_.end(), [](const Symbol& a, const Symbol& b) {
         if (a.addr != b.addr) return a.addr < b.addr;
@@ -89,7 +107,7 @@ void ElfFile::parse() {
     for (std::size_t i = 0; i < functions_.size(); ++i) by_addr_[functions_[i].addr] = i;
 }
 
-void ElfFile::parse_symbols(const Section& symtab) {
+void Image::parse_symbols(const Section& symtab) {
     Reader r{data_};
     std::uint32_t link = 0;
     // sh_link is not kept in Section; read it again from the header table
@@ -117,7 +135,7 @@ void ElfFile::parse_symbols(const Section& symtab) {
 // PLT stubs carry no symbols. Each stub jumps through a GOT slot (jmp qword ptr [rip+X]); the
 // slot's relocation (JUMP_SLOT in .rela.plt, GLOB_DAT in .rela.dyn for .plt.got) names the target.
 // This covers .plt (lazy binding, no IBT), .plt.sec (IBT) and .plt.got alike.
-void ElfFile::parse_plt() {
+void Image::parse_plt() {
     Reader r{data_};
     const Section* dynsym = section(".dynsym");
     const Section* dynstr = section(".dynstr");
@@ -217,7 +235,9 @@ struct EhReader {
 };
 }  // namespace
 
-std::vector<Symbol> ElfFile::eh_frame_functions() const {
+std::vector<Symbol> Image::unwind_functions() const { return format_ == Format::Pe ? pdata() : eh_frame(); }
+
+std::vector<Symbol> Image::eh_frame() const {
     std::vector<Symbol> out;
     const Section* eh = section(".eh_frame");
     if (!eh || eh->type == SHT_NOBITS || eh->offset + eh->size > data_.size()) return out;
@@ -275,25 +295,25 @@ std::vector<Symbol> ElfFile::eh_frame_functions() const {
     return out;
 }
 
-const Section* ElfFile::section(const std::string& name) const {
+const Section* Image::section(const std::string& name) const {
     for (const auto& s : sections_)
         if (s.name == name) return &s;
     return nullptr;
 }
 
-const Section* ElfFile::section_at(std::uint64_t addr) const {
+const Section* Image::section_at(std::uint64_t addr) const {
     for (const auto& s : sections_)
         if (s.allocated() && addr >= s.addr && addr < s.addr + s.size) return &s;
     return nullptr;
 }
 
-std::optional<Symbol> ElfFile::function_at(std::uint64_t addr) const {
+std::optional<Symbol> Image::function_at(std::uint64_t addr) const {
     auto it = by_addr_.find(addr);
     if (it == by_addr_.end()) return std::nullopt;
     return functions_[it->second];
 }
 
-std::optional<Symbol> ElfFile::function_containing(std::uint64_t addr) const {
+std::optional<Symbol> Image::function_containing(std::uint64_t addr) const {
     auto it = by_addr_.upper_bound(addr);
     if (it == by_addr_.begin()) return std::nullopt;
     --it;
@@ -302,23 +322,23 @@ std::optional<Symbol> ElfFile::function_containing(std::uint64_t addr) const {
     return s;
 }
 
-std::optional<Symbol> ElfFile::find_function(const std::string& name) const {
+std::optional<Symbol> Image::find_function(const std::string& name) const {
     for (const auto& s : functions_)
         if (s.name == name) return s;
     return std::nullopt;
 }
 
-std::span<const std::uint8_t> ElfFile::bytes_at(std::uint64_t addr, std::uint64_t max_len) const {
+std::span<const std::uint8_t> Image::bytes_at(std::uint64_t addr, std::uint64_t max_len) const {
     const Section* s = section_at(addr);
-    if (!s || s->type == SHT_NOBITS) return {};
+    if (!s || addr - s->addr >= s->file_size) return {};
     std::uint64_t off = s->offset + (addr - s->addr);
-    std::uint64_t avail = s->addr + s->size - addr;
+    std::uint64_t avail = s->file_size - (addr - s->addr);
     if (off > data_.size()) return {};
     avail = std::min({avail, max_len, static_cast<std::uint64_t>(data_.size() - off)});
     return {data_.data() + off, static_cast<std::size_t>(avail)};
 }
 
-std::optional<std::string> ElfFile::string_at(std::uint64_t addr, std::size_t max_len) const {
+std::optional<std::string> Image::string_at(std::uint64_t addr, std::size_t max_len) const {
     auto b = bytes_at(addr, max_len + 1);
     std::string s;
     for (auto c : b) {

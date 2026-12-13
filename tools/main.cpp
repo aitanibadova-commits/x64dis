@@ -46,7 +46,7 @@ std::string hex_bytes(const Instruction& i) {
     return s;
 }
 
-void print_listing(const std::uint8_t* data, std::size_t size, std::uint64_t base, bool bytes, const ElfFile* elf) {
+void print_listing(const std::uint8_t* data, std::size_t size, std::uint64_t base, bool bytes, const Image* elf) {
     std::size_t off = 0;
     while (off < size) {
         const std::uint64_t addr = base + off;
@@ -63,7 +63,7 @@ void print_listing(const std::uint8_t* data, std::size_t size, std::uint64_t bas
 std::uint64_t parse_addr(const std::string& s) { return std::stoull(s, nullptr, 0); }
 
 int cmd_disasm(const std::vector<std::string>& args, bool bytes) {
-    ElfFile elf = ElfFile::load(args.at(0));
+    Image elf = Image::load(args.at(0));
     std::string what = args.size() > 1 ? args[1] : ".text";
     if (const Section* s = elf.section(what)) {
         auto b = elf.bytes_at(s->addr, s->size);
@@ -80,7 +80,7 @@ int cmd_disasm(const std::vector<std::string>& args, bool bytes) {
 }
 
 int cmd_funcs(const std::vector<std::string>& args) {
-    ElfFile elf = ElfFile::load(args.at(0));
+    Image elf = Image::load(args.at(0));
     auto fns = discover_functions(elf);
     std::printf("%-18s %7s %7s %6s %6s  %s\n", "address", "blocks", "insns", "edges", "cc", "name");
     std::size_t total = 0;
@@ -95,7 +95,7 @@ int cmd_funcs(const std::vector<std::string>& args) {
 }
 
 int cmd_cfg(const std::vector<std::string>& args, bool tables) {
-    ElfFile elf = ElfFile::load(args.at(0));
+    Image elf = Image::load(args.at(0));
     const std::string& what = args.at(1);
     std::uint64_t addr = 0;
     std::string name = what;
@@ -105,14 +105,14 @@ int cmd_cfg(const std::vector<std::string>& args, bool tables) {
         std::fprintf(stderr, "x64dis: unknown function '%s'\n", what.c_str());
         return 1;
     }
-    ElfCodeSource src(elf);
+    ImageCodeSource src(elf);
     Function fn = build_function(src, addr, name, tables);
     std::fputs(to_dot(fn, &elf).c_str(), stdout);
     return 0;
 }
 
 int cmd_sections(const std::vector<std::string>& args) {
-    ElfFile elf = ElfFile::load(args.at(0));
+    Image elf = Image::load(args.at(0));
     std::printf("%-22s %-18s %-10s %-10s %s\n", "name", "address", "offset", "size", "flags");
     for (const auto& s : elf.sections()) {
         if (s.name.empty()) continue;

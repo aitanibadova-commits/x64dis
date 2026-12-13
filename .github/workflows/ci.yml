@@ -12,7 +12,9 @@ jobs:
       matrix:
         compiler: [gcc, clang]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+      - name: Install MinGW-w64 (Windows PE test fixtures)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq mingw-w64
       - name: Configure
         run: |
           if [ "${{ matrix.compiler }}" = clang ]; then export CXX=clang++; else export CXX=g++; fi
@@ -30,6 +32,8 @@ jobs:
             /usr/bin/ls /usr/bin/bash /usr/bin/git /lib/x86_64-linux-gnu/libc.so.6 \
             /lib/x86_64-linux-gnu/libcrypto.so.3 /lib/x86_64-linux-gnu/libstdc++.so.6 \
             --operands --min-length 99.99 --min-mnemonic 99.99
+      - name: Differential test on a Windows PE
+        run: python3 tools/compare_objdump.py build/x64dis build/pe/dispatch.exe --operands --min-length 99.99 --min-mnemonic 99.9
       - name: CFG recovery on the sample program
         run: |
           gcc -O2 -o dispatch examples/dispatch.c

@@ -8,7 +8,7 @@
 #include <vector>
 
 #include "x64dis/decoder.hpp"
-#include "x64dis/elf.hpp"
+#include "x64dis/image.hpp"
 
 namespace x64dis {
 
@@ -39,15 +39,15 @@ public:
     virtual bool is_noreturn(std::uint64_t /*call_target*/) const { return false; }
 };
 
-class ElfCodeSource : public CodeSource {
+class ImageCodeSource : public CodeSource {
 public:
-    explicit ElfCodeSource(const ElfFile& elf) : elf_(elf) {}
+    explicit ImageCodeSource(const Image& image) : elf_(image) {}
     std::span<const std::uint8_t> code_at(std::uint64_t addr) const override;
     bool is_noreturn(std::uint64_t target) const override;
     bool read_i32(std::uint64_t addr, std::int32_t& out) const;   // any mapped section
 
 private:
-    const ElfFile& elf_;
+    const Image& elf_;
     // inferred no-return functions: none of their blocks reaches a ret (e.g. wrappers around
     // exit/abort). Computed on demand and cached; 'in progress' entries break recursion.
     mutable std::map<std::uint64_t, int> noreturn_cache_;   // 0 = returns, 1 = no-return, 2 = in progress
@@ -61,12 +61,15 @@ Function build_function(const CodeSource& src, std::uint64_t entry, std::string 
                         bool jump_tables = true);
 
 // Intel syntax plus a symbol / string annotation for branch targets and rip-relative operands.
-std::string annotate(const Instruction& insn, const ElfFile* elf);
+std::string annotate(const Instruction& insn, const Image* image);
 
 // Graphviz DOT output for one function's CFG.
-std::string to_dot(const Function& fn, const ElfFile* elf = nullptr);
+std::string to_dot(const Function& fn, const Image* image = nullptr);
 
-// Discovers functions: symbols, the entry point, and direct call targets reached from them.
-std::vector<Function> discover_functions(const ElfFile& elf, std::size_t limit = 100000);
+// Discovers functions: symbols, unwind tables (.eh_frame / .pdata), the entry point, and direct
+// call targets reached from them.
+std::vector<Function> discover_functions(const Image& image, std::size_t limit = 100000);
+
+using ElfCodeSource = ImageCodeSource;   // name kept from the ELF-only API
 
 }  // namespace x64dis

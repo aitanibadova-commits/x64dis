@@ -5,7 +5,8 @@
 **An x86-64 disassembler and control-flow graph builder, written from scratch in C++20.**
 
 Table-driven decoder for legacy, SSE, VEX (AVX/AVX2/FMA/BMI), EVEX (AVX-512) and XOP encodings ·
-ELF loader with PLT and `.eh_frame` function discovery · recursive-descent CFG recovery with
+ELF and Windows PE loaders with PLT/IAT import naming and `.eh_frame`/`.pdata` function discovery ·
+recursive-descent CFG recovery with
 switch-table resolution and no-return inference · Graphviz output.
 
 [![CI](https://github.com/aitanibadova-commits/x64dis/actions/workflows/ci.yml/badge.svg)](https://github.com/aitanibadova-commits/x64dis/actions/workflows/ci.yml)
@@ -66,6 +67,27 @@ with `gcc -O2`. Several features show up in it:
 - **PLT calls** are named (`__printf_chk@plt`, `__stack_chk_fail@plt`), and so are **string
   operands** (`"bad opcode"`, `"%ld\n"`).
 
+## Windows PE
+
+The same commands work on 64-bit Windows executables and DLLs:
+
+- Functions come from the COFF symbol table and exports, or from the `.pdata` exception table in
+  stripped files. On x64, every non-leaf function must have a `.pdata` entry.
+- Imports are named twice: at their IAT slots (`call qword ptr [rip+...] <CreateFileA@iat>`) and
+  at the `jmp [rip+slot]` stubs that MinGW emits (`call ... <printf@thunk>`).
+- Both jump-table idioms are recovered: offsets relative to the table (GCC, Clang, MinGW) and
+  RVAs relative to `__ImageBase` (MSVC: `mov ecx, [rdx+rax*4+rva]`).
+- `ExitProcess`, `exit` and `__report_gsfailure` count as no-return calls even through the IAT.
+
+```console
+$ x64dis funcs dispatch-stripped.exe | grep switch
+0x140001530             22     120     32     12  sub_140001530  [switch]
+```
+
+The tests build `examples/dispatch.c` with MinGW-w64, with and without symbols, and check that
+stripped and unstripped builds yield the same functions. CI also compares the decoder with
+objdump on that EXE, and runs a fuzz test that corrupts PE headers.
+
 ## Commands
 
 | Command | |
@@ -98,7 +120,7 @@ flowchart LR
     O --> I[Instruction]
     I --> F[Intel syntax]
     I --> C[CFG builder]
-    L[ELF loader<br/>symbols · PLT · .eh_frame] --> C
+    L[ELF / PE loader<br/>symbols · imports · .eh_frame / .pdata] --> C
     C --> D[DOT]
 ```
 
@@ -107,7 +129,8 @@ flowchart LR
 | `src/decoder.cpp` | Prefix handling, the one-byte, 0F, 0F38 and 0F3A maps, x87, opcode groups, SSE with mandatory prefixes, VEX/EVEX/XOP front ends, ModRM/SIB/VSIB addressing |
 | `src/vex_table.hpp` | Declarative VEX/EVEX table: map, prefix, W, ModRM.reg/mod constraints, operand shapes, element size, and `{d\|q}` names selected by W |
 | `src/format.cpp` | Intel-syntax printer: operand sizes, `{k}{z}`, `{1toN}`, `{rn-sae}`, objdump-compatible spellings |
-| `src/elf.cpp` | ELF64 parser: sections, `.symtab`/`.dynsym`, PLT names resolved through GOT relocations, `.eh_frame` CIE/FDE parser |
+| `src/image.cpp` | ELF64 parser: sections, `.symtab`/`.dynsym`, PLT names resolved through GOT relocations, `.eh_frame` CIE/FDE parser |
+| `src/pe.cpp` | PE32+ parser: sections, COFF symbols, exports, imports (IAT slots `name@iat`, jump stubs `name@thunk`), `.pdata` RUNTIME_FUNCTION table with chained entries skipped |
 | `src/cfg.cpp` | Recursive descent, block splitting, switch-table recovery, no-return inference, function discovery, DOT |
 | `tools/main.cpp` | Command-line front end |
 | `tools/compare_objdump.py` | Differential tester against objdump |
@@ -140,7 +163,7 @@ flowchart LR
 - A deterministic fuzz test decodes 200,000 random byte strings and checks that
   `1 ≤ length ≤ input`.
 - The whole suite and full-binary runs are clean under ASan and UBSan.
-- The ELF parser bounds-checks every offset. Malformed files raise `ElfError` instead of reading
+- The ELF and PE parsers bound-check every offset. Malformed files raise `ImageError` instead of reading
   out of range.
 
 ## Build
@@ -184,7 +207,7 @@ if (insn.valid()) std::puts(x64dis::format(insn).c_str());
   - APX (REX2 and extended EVEX).
 - **Jump tables:** only the PIC idiom that GCC and Clang emit is recognized (32-bit offsets
   relative to the table). Absolute 64-bit tables from non-PIC code are not.
-- **Function discovery** uses symbols, `.eh_frame`, the entry point and direct call targets.
+- **Function discovery** uses symbols, `.eh_frame` / `.pdata`, the entry point and direct call targets.
   Functions that are reached only through pointers and have no unwind info are missed.
 
 ## License
