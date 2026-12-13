@@ -14,6 +14,8 @@ switch-table resolution and no-return inference · Graphviz output.
 ![dependencies](https://img.shields.io/badge/dependencies-none-success)
 ![license](https://img.shields.io/badge/license-MIT-blue)
 
+<img src="docs/demo.gif" width="820" alt="x64dis listing functions and disassembling one">
+
 </div>
 
 ---
